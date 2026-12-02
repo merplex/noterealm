@@ -13,6 +13,7 @@ import { stripHtml } from '../../utils/diff';
 import CachedImage from '../CachedImage';
 import { useFontSize } from '../../utils/useFontSize';
 import { useLocale } from '../../utils/useLocale';
+import { useBackHandler } from '../../utils/backHandler';
 
 function AIOverlay({ children }) {
   const overlayRef = useRef(null);
@@ -50,27 +51,51 @@ function FullscreenViewer({ src, allImages, onNavigate, onClose }) {
   const containerRef = useRef(null);
   const [scale, setScale] = useState(1);
   const [translate, setTranslate] = useState({ x: 0, y: 0 });
-  const st = useRef({ scale: 1, tx: 0, ty: 0, pinching: false, startDist: 0, startScale: 1, dragging: false, startTouchX: 0, startTouchY: 0, startTx: 0, startTy: 0, moved: false });
+  const [touching, setTouching] = useState(false);
+  const st = useRef({ scale: 1, tx: 0, ty: 0, pinching: false, startDist: 0, startScale: 1, dragging: false, startTouchX: 0, startTouchY: 0, startTx: 0, startTy: 0, moved: false, overX: 0 });
 
   const allImagesRef = useRef(allImages);
   const srcRef = useRef(src);
   const onNavigateRef = useRef(onNavigate);
+  const onCloseRef = useRef(onClose);
   useEffect(() => { allImagesRef.current = allImages; }, [allImages]);
   useEffect(() => { srcRef.current = src; }, [src]);
   useEffect(() => { onNavigateRef.current = onNavigate; }, [onNavigate]);
+  useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
 
-  useEffect(() => {
-    st.current.scale = 1; st.current.tx = 0; st.current.ty = 0;
+  const resetZoom = useCallback(() => {
+    const s = st.current;
+    s.scale = 1; s.tx = 0; s.ty = 0; s.overX = 0;
     setScale(1); setTranslate({ x: 0, y: 0 });
-  }, [src]);
+  }, []);
+
+  useEffect(() => { resetZoom(); }, [src, resetZoom]);
+
+  // Back gesture: รูปซูมอยู่ → ย่อกลับขนาดปกติ, ไม่ได้ซูม → ปิด viewer กลับไปที่โน้ต
+  useBackHandler(true, () => {
+    if (st.current.scale > 1.05) resetZoom();
+    else onCloseRef.current?.();
+  });
+
+  // ขอบเขตการเลื่อน: ห้ามเลื่อนจนขอบรูปหลุดเข้ามาในจอ (ถ้ารูปเล็กกว่าจอในแกนนั้น → ล็อกกลาง)
+  const getBounds = (scaleVal) => {
+    const img = containerRef.current?.querySelector('img');
+    const W = window.innerWidth, H = window.innerHeight;
+    if (!img) return { maxX: 0, maxY: 0 };
+    const w = img.offsetWidth * scaleVal, h = img.offsetHeight * scaleVal;
+    return { maxX: Math.max(0, (w - W) / 2), maxY: Math.max(0, (h - H) / 2) };
+  };
+  const clamp = (v, m) => Math.min(m, Math.max(-m, v));
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const dist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+    const OVERSCROLL_NAV = 80; // ดึงเกินขอบเท่านี้ (px) → ไปรูปถัดไป
 
     const onStart = (e) => {
-      const s = st.current; s.moved = false;
+      const s = st.current; s.moved = false; s.overX = 0;
+      setTouching(true);
       if (e.touches.length === 2) {
         s.pinching = true; s.dragging = false;
         s.startDist = dist(e.touches[0], e.touches[1]);
@@ -88,42 +113,58 @@ function FullscreenViewer({ src, allImages, onNavigate, onClose }) {
       if (s.pinching && e.touches.length === 2) {
         const d = dist(e.touches[0], e.touches[1]);
         s.scale = Math.min(6, Math.max(1, s.startScale * d / s.startDist));
-        setScale(s.scale); s.moved = true; e.preventDefault();
+        const { maxX, maxY } = getBounds(s.scale);
+        s.tx = clamp(s.tx, maxX); s.ty = clamp(s.ty, maxY);
+        setScale(s.scale); setTranslate({ x: s.tx, y: s.ty });
+        s.moved = true; e.preventDefault();
       } else if (s.dragging && e.touches.length === 1) {
         const dx = e.touches[0].clientX - s.startTouchX;
         const dy = e.touches[0].clientY - s.startTouchY;
         if (s.scale > 1) {
           if (Math.abs(dx) > 3 || Math.abs(dy) > 3) s.moved = true;
-          s.tx = s.startTx + dx; s.ty = s.startTy + dy;
-          setTranslate({ x: s.tx, y: s.ty }); e.preventDefault();
+          const { maxX, maxY } = getBounds(s.scale);
+          const rawX = s.startTx + dx;
+          s.tx = clamp(rawX, maxX);
+          s.ty = clamp(s.startTy + dy, maxY);
+          s.overX = rawX - s.tx; // ส่วนที่ดึงเกินขอบซ้าย/ขวา
+          // rubber-band เล็กน้อยให้รู้ว่าถึงขอบแล้ว
+          setTranslate({ x: s.tx + s.overX * 0.3, y: s.ty });
+          e.preventDefault();
         } else {
           if (Math.abs(dx) > 8 || Math.abs(dy) > 8) s.moved = true;
         }
       }
     };
 
+    const navigate = (dir) => {
+      const imgs = allImagesRef.current;
+      const curIdx = imgs.indexOf(srcRef.current);
+      if (dir > 0 && curIdx < imgs.length - 1) { onNavigateRef.current(imgs[curIdx + 1]); return true; }
+      if (dir < 0 && curIdx > 0) { onNavigateRef.current(imgs[curIdx - 1]); return true; }
+      return false;
+    };
+
     const onEnd = (e) => {
       const s = st.current;
       if (e.touches.length === 0) {
+        setTouching(false);
         if (s.scale < 1.1) {
           s.scale = 1; s.tx = 0; s.ty = 0;
           setScale(1); setTranslate({ x: 0, y: 0 });
         }
         if (!s.moved) {
-          if (s.scale > 1.05) {
-            s.scale = 1; s.tx = 0; s.ty = 0;
-            setScale(1); setTranslate({ x: 0, y: 0 });
-          } else {
-            onClose();
-          }
+          if (s.scale > 1.05) resetZoom();
+          else onCloseRef.current?.();
         } else if (s.scale <= 1.05) {
           const dx = e.changedTouches[0].clientX - s.startTouchX;
           const dy = e.changedTouches[0].clientY - s.startTouchY;
-          if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) {
-            const imgs = allImagesRef.current;
-            const curIdx = imgs.indexOf(srcRef.current);
-            if (dx < 0 && curIdx < imgs.length - 1) onNavigateRef.current(imgs[curIdx + 1]);
-            else if (dx > 0 && curIdx > 0) onNavigateRef.current(imgs[curIdx - 1]);
+          if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) navigate(dx < 0 ? 1 : -1);
+        } else {
+          // ซูมอยู่: force ดึงเกินขอบมากพอ → ไปรูปถัดไป/ก่อนหน้า (ยกเว้นรูปแรก/สุดท้าย) ไม่งั้นเด้งกลับ
+          const over = s.overX;
+          s.overX = 0;
+          if (!(Math.abs(over) > OVERSCROLL_NAV && navigate(over < 0 ? 1 : -1))) {
+            setTranslate({ x: s.tx, y: s.ty });
           }
         }
         s.pinching = false; s.dragging = false;
@@ -142,12 +183,12 @@ function FullscreenViewer({ src, allImages, onNavigate, onClose }) {
       el.removeEventListener('touchmove', onMove);
       el.removeEventListener('touchend', onEnd);
     };
-  }, [onClose]);
+  }, [resetZoom]);
 
   const curIdx = allImages.indexOf(src);
 
   return (
-    <div ref={containerRef} style={styles.fullscreenOverlay}>
+    <div ref={containerRef} style={{ ...styles.fullscreenOverlay, overflow: 'hidden', touchAction: 'none' }}>
       <div style={{ position: 'relative', display: 'inline-flex' }}>
         <button
           style={{ position: 'absolute', top: 8, right: 8, zIndex: 1, background: 'rgba(0,0,0,0.5)', border: 'none', color: '#fff', fontSize: 18, width: 36, height: 36, borderRadius: '50%', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
@@ -166,7 +207,7 @@ function FullscreenViewer({ src, allImages, onNavigate, onClose }) {
             ...styles.fullscreenImg,
             transform: `translate(${translate.x}px, ${translate.y}px) scale(${scale})`,
             transformOrigin: 'center center',
-            transition: scale === 1 ? 'transform 0.2s' : 'none',
+            transition: touching ? 'none' : 'transform 0.2s',
             cursor: scale > 1 ? 'grab' : 'default',
             userSelect: 'none',
             WebkitUserSelect: 'none',
@@ -965,6 +1006,12 @@ export default function NoteEditor({ note, onClose, onNavigateToNote }) {
 
   // landscape + มีรูปหรือมี relate → right panel แทน gallery bar ด้านล่าง
   const showRightPanel = isLandscape && (allImages.length > 0 || hasRelates);
+
+  // Back gesture (Android): ออกจากโน้ตกลับหน้าแรก — viewer รูปขยาย register ทับอยู่ด้านบนเมื่อเปิด
+  useBackHandler(true, () => {
+    if (previewNote) { setPreviewNote(null); return; }
+    doAutoSave(); onClose?.();
+  });
 
   const handleSwipeTouchStart = (e) => {
     if (fullscreenImg) return;

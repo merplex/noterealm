@@ -5,6 +5,7 @@ import { useLocale } from './utils/useLocale';
 import { Capacitor } from '@capacitor/core';
 import { getAlertSettings, leadTimeMs } from './utils/alertSettings';
 import { StatusBar, Style } from '@capacitor/status-bar';
+import { installBackButton, useBackHandler } from './utils/backHandler';
 import Header from './components/Header';
 import Sidebar from './components/Sidebar';
 import Settings from './components/Settings';
@@ -42,6 +43,13 @@ export default function App() {
   const [priorityFilter, setPriorityFilter] = useState(null);
   const [calendarSelectedDay, setCalendarSelectedDay] = useState(null);
   const [isWide, setIsWide] = useState(() => window.innerWidth >= 768);
+
+  // Android back gesture/button: ปิด overlay ทีละชั้นแทนการออกจากแอป
+  useEffect(() => { installBackButton(); }, []);
+  useBackHandler(showSidebar, () => setShowSidebar(false));
+  useBackHandler(showSettings, () => setShowSettings(false));
+  useBackHandler(editingTodo !== null, () => setEditingTodo(null));
+  useBackHandler(!!historyNote, () => setHistoryNote(null));
 
   useEffect(() => {
     const handler = () => setIsWide(window.innerWidth >= 768);
