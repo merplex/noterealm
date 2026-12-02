@@ -231,6 +231,7 @@ export default function NoteEditor({ note, onClose, onNavigateToNote }) {
   const [fullscreenImg, setFullscreenImg] = useState(null);
   const bodyRef = useRef(null);
   const galleryRef = useRef(null);
+  const imgRingRef = useRef(null); // กรอบไฮไลต์รูปที่กำลังดูใน note
   const [historyNote, setHistoryNote] = useState(null);
   const [tagInput, setTagInput] = useState('');
   const tagInputRef = useRef(null);
@@ -299,17 +300,60 @@ export default function NoteEditor({ note, onClose, onNavigateToNote }) {
     );
   }, [note, state.notes]);
 
+  // ไฮไลต์รูปที่กำลังดู — กรอบใน gallery + กรอบ overlay รอบรูปใน note
+  // (ใช้ overlay div แยก ไม่แตะ style ของ <img> ใน contentEditable เพื่อไม่ให้ติดไปตอนเซฟ content)
+  const highlightImage = (idx) => {
+    const body = bodyRef.current;
+    const textarea = textareaRef.current;
+    const ring = imgRingRef.current;
+    const img = textarea?.querySelectorAll('img')[idx];
+    if (ring) {
+      if (img && body) {
+        const r = img.getBoundingClientRect();
+        const b = body.getBoundingClientRect();
+        ring.style.display = 'block';
+        ring.style.top = `${r.top - b.top + body.scrollTop - 3}px`;
+        ring.style.left = `${r.left - b.left + body.scrollLeft - 3}px`;
+        ring.style.width = `${r.width + 6}px`;
+        ring.style.height = `${r.height + 6}px`;
+      } else {
+        ring.style.display = 'none';
+      }
+    }
+    const galleryScroll = galleryRef.current?.firstChild;
+    const galleryImgs = galleryScroll?.children;
+    if (!galleryImgs) return;
+    Array.from(galleryImgs).forEach((gImg, i) => {
+      const active = i === idx;
+      gImg.style.transform = active ? 'scale(1.03)' : 'scale(1)';
+      gImg.style.boxShadow = active ? `0 0 0 3px ${C.amber}` : 'none';
+      gImg.style.opacity = active ? '1' : '0.7';
+    });
+    const gImg = galleryImgs[idx];
+    if (gImg) {
+      const scrollLeft = gImg.offsetLeft - galleryScroll.clientWidth / 2 + gImg.clientWidth / 2;
+      galleryScroll.scrollTo({ left: scrollLeft, behavior: 'smooth' });
+    }
+  };
+  const highlightRef = useRef(highlightImage);
+  highlightRef.current = highlightImage;
+
   // Track nearest image on scroll and center it in gallery
   useEffect(() => {
     const body = bodyRef.current;
-    const gallery = galleryRef.current;
-    if (!body || !gallery || !hasGallery) return;
+    if (!body || !hasGallery) {
+      if (imgRingRef.current) imgRingRef.current.style.display = 'none';
+      return;
+    }
 
     const handleScroll = () => {
       const textarea = textareaRef.current;
       if (!textarea) return;
       const imgs = textarea.querySelectorAll('img');
-      if (imgs.length === 0) return;
+      if (imgs.length === 0) {
+        if (imgRingRef.current) imgRingRef.current.style.display = 'none';
+        return;
+      }
 
       const bodyRect = body.getBoundingClientRect();
       const centerY = bodyRect.top + bodyRect.height / 2;
@@ -320,25 +364,19 @@ export default function NoteEditor({ note, onClose, onNavigateToNote }) {
         const dist = Math.abs(rect.top + rect.height / 2 - centerY);
         if (dist < minDist) { minDist = dist; nearestIdx = i; }
       });
-
-      // Center the nearest gallery image and enlarge it
-      const galleryScroll = gallery.firstChild;
-      const galleryImgs = galleryScroll?.children;
-      if (!galleryImgs) return;
-      Array.from(galleryImgs).forEach((gImg, i) => {
-        gImg.style.transform = i === nearestIdx ? 'scale(1.05)' : 'scale(1)';
-      });
-      if (galleryImgs[nearestIdx]) {
-        const gImg = galleryImgs[nearestIdx];
-        const scrollLeft = gImg.offsetLeft - galleryScroll.clientWidth / 2 + gImg.clientWidth / 2;
-        galleryScroll.scrollTo({ left: scrollLeft, behavior: 'smooth' });
-      }
+      highlightRef.current(nearestIdx);
     };
 
     body.addEventListener('scroll', handleScroll);
+    const textarea = textareaRef.current;
+    textarea?.addEventListener('input', handleScroll);
     // Initial call
-    setTimeout(handleScroll, 200);
-    return () => body.removeEventListener('scroll', handleScroll);
+    const t = setTimeout(handleScroll, 200);
+    return () => {
+      clearTimeout(t);
+      body.removeEventListener('scroll', handleScroll);
+      textarea?.removeEventListener('input', handleScroll);
+    };
   }, [hasGallery, allImages.length]);
 
   // Set initial content in contentEditable div
@@ -996,6 +1034,7 @@ export default function NoteEditor({ note, onClose, onNavigateToNote }) {
 
         {/* Scrollable body */}
         <div style={styles.body} ref={bodyRef}>
+          <div ref={imgRingRef} style={styles.imgRing} />
           <input
             type="text"
             placeholder={t('editor.titlePlaceholder')}
@@ -1020,23 +1059,10 @@ export default function NoteEditor({ note, onClose, onNavigateToNote }) {
                 return;
               }
               // If clicked on an inline image, highlight it in gallery
-              if (e.target.tagName === 'IMG' && galleryRef.current) {
+              if (e.target.tagName === 'IMG') {
                 const imgs = Array.from(textareaRef.current.querySelectorAll('img'));
                 const idx = imgs.indexOf(e.target);
-                if (idx >= 0) {
-                  const galleryScroll = galleryRef.current.firstChild;
-                  const galleryImgs = galleryScroll?.children;
-                  if (galleryImgs) {
-                    Array.from(galleryImgs).forEach((gImg, i) => {
-                      gImg.style.transform = i === idx ? 'scale(1.05)' : 'scale(1)';
-                    });
-                    if (galleryImgs[idx]) {
-                      const gImg = galleryImgs[idx];
-                      const scrollLeft = gImg.offsetLeft - galleryScroll.clientWidth / 2 + gImg.clientWidth / 2;
-                      galleryScroll.scrollTo({ left: scrollLeft, behavior: 'smooth' });
-                    }
-                  }
-                }
+                if (idx >= 0) highlightImage(idx);
               }
             }}
             style={{ ...styles.textarea, fontSize: 16 + d, lineHeight: 1.7 + d * 0.02, WebkitUserSelect: 'text', WebkitTouchCallout: 'none' }}
@@ -1478,6 +1504,17 @@ const styles = {
     flex: 1,
     overflowY: 'auto',
     padding: '12px 16px',
+    position: 'relative', // ให้ imgRing (absolute) เลื่อนตาม content
+  },
+  imgRing: {
+    display: 'none',
+    position: 'absolute',
+    border: `2px solid ${C.amber}`,
+    borderRadius: 5,
+    boxShadow: '0 0 0 2px rgba(217,119,6,0.25)',
+    pointerEvents: 'none',
+    zIndex: 2,
+    transition: 'top 0.15s, left 0.15s, width 0.15s, height 0.15s',
   },
   titleInput: {
     width: '100%',
@@ -1732,7 +1769,7 @@ const styles = {
     cursor: 'pointer',
     flexShrink: 0,
     objectFit: 'contain',
-    transition: 'transform 0.2s',
+    transition: 'transform 0.2s, box-shadow 0.2s, opacity 0.2s',
   },
   fullscreenOverlay: {
     position: 'fixed',

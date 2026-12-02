@@ -166,7 +166,7 @@ export default function Settings({ onClose }) {
           ...orphanNotes.map(n => db.notes.update(n.id, { userId: user.id, dirty: true })),
           ...orphanTodos.map(t => db.todos.update(t.id, { userId: user.id, dirty: true })),
         ]);
-        await sync();
+        await sync().catch((e) => console.warn('[LINE trim] sync', e));
         const [notes, todos] = await Promise.all([
           db.notes.orderBy('updatedAt').reverse().toArray(),
           db.todos.orderBy('updatedAt').reverse().toArray(),
@@ -232,10 +232,12 @@ export default function Settings({ onClose }) {
     dispatch({ type: 'SET_LINE_TRIM', payload: period });
     try {
       await lineApi.trim(period);
-      // Reload notes เพื่อแสดง content ที่ตัดแล้ว
-      const notes = await notesApi.list();
+      // pull ผ่าน sync → อัปเดต IndexedDB (ไม่งั้นเปิดแอปใหม่จะเห็น content เก่าจาก local)
+      await sync().catch((e) => console.warn('[LINE trim] sync', e));
+      const { db } = await import('../db/localDb');
+      const notes = await db.notes.orderBy('updatedAt').reverse().toArray();
       dispatch({ type: 'SET_NOTES', payload: notes });
-    } catch { /* silent */ }
+    } catch (e) { console.warn('[LINE trim]', e); }
   };
 
   return (

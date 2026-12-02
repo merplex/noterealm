@@ -112,23 +112,55 @@ async function replyMessage(replyToken, text) {
   }).catch((err) => console.error('reply error:', err.message));
 }
 
-// ดึง dates ทั้งหมดจาก content (เรียงใหม่→เก่า)
-function parseDayMarkers(content) {
-  return [...(content || '').matchAll(/<!-- LINE_DAY:(\d{4}-\d{2}-\d{2}) -->/g)].map((m) => m[1]);
+const PERIOD_DAYS = { week: 7, month: 30, year: 365 };
+
+// วันที่ (YYYY-MM-DD, Bangkok) ย้อนหลัง n วันจากวันนี้
+function cutoffKey(period) {
+  const days = PERIOD_DAYS[period] || 30;
+  return new Date(Date.now() - days * 86400000).toLocaleDateString('en-CA', { timeZone: 'Asia/Bangkok' });
 }
 
-// เช็คว่า note เกิน period หรือยัง (rolling window: newest day marker vs วันนี้)
-function isNoteExpired(content, period) {
-  const dates = parseDayMarkers(content);
-  if (dates.length < 1) return false;
-  const newest = dates[0]; // prepend ไว้ด้านบนสุด → index 0 = ล่าสุดเสมอ
-  const diffMs = Date.now() - new Date(newest + 'T00:00:00+07:00').getTime();
-  const diffDays = diffMs / (1000 * 60 * 60 * 24);
-  const maxDays = period === 'week' ? 7 : period === 'month' ? 30 : 365;
-  return diffDays >= maxDays;
+// แยก content เป็น section รายวัน — section เริ่มที่ <hr> (ถ้ามี) + <div data-date="..."> ของ day header
+// คืน { head, sections: [{ date, html }] } เรียงตามลำดับใน content (ใหม่→เก่า)
+function splitDaySections(content) {
+  const html = content || '';
+  const re = /(?:<hr[^>]*>\s*)?<div[^>]*data-date="(\d{4}-\d{2}-\d{2})"/g;
+  const starts = [];
+  let m;
+  while ((m = re.exec(html)) !== null) starts.push({ idx: m.index, date: m[1] });
+  if (starts.length === 0) return { head: html, sections: [] };
+  const sections = starts.map((s, i) => ({
+    date: s.date,
+    html: html.slice(s.idx, i + 1 < starts.length ? starts[i + 1].idx : html.length),
+  }));
+  return { head: html.slice(0, starts[0].idx), sections };
 }
 
-async function findOrCreateLineNote(senderId, senderName) {
+// ตัดส่วนที่เก่ากว่า period ออกจาก note → ย้ายไปเก็บใน note ใหม่ที่ archived (ไม่ทิ้งข้อมูล)
+// คืน true ถ้ามีการตัด
+async function trimLineNote(note, period, db = pool) {
+  const { head, sections } = splitDaySections(note.content);
+  const cutoff = cutoffKey(period);
+  const keep = sections.filter((s) => s.date >= cutoff);
+  const old = sections.filter((s) => s.date < cutoff);
+  if (old.length === 0) return false;
+
+  const dates = old.map((s) => s.date).sort();
+  const title = `${note.title || 'LINE'} (${dates[0]} – ${dates[dates.length - 1]})`;
+  const archiveTags = (note.tags || []).filter((t) => !t.startsWith('_line_id:') && !t.startsWith('_line_trim:'));
+  await db.query(
+    `INSERT INTO notes (id, user_id, title, content, tags, pinned, archived, images, ai_blocks, source, refs, history)
+     VALUES (gen_random_uuid(), $1, $2, $3, $4, false, true, '{}', '[]', 'line', '{}', '[]')`,
+    [note.user_id ?? null, title, old.map((s) => s.html).join(''), archiveTags]
+  );
+  const newContent = head + keep.map((s) => s.html).join('');
+  await db.query(`UPDATE notes SET content=$1, updated_at=NOW() WHERE id=$2`, [newContent, note.id]);
+  note.content = newContent;
+  console.log('[LINE] trimmed note', note.id, '— moved', old.length, 'day(s) older than', cutoff, 'to archive');
+  return true;
+}
+
+async function saveToLineNote(senderId, senderName, bodyHtml) {
   const idTag = `_line_id:${senderId}`;
   const title = `LINE: ${senderName}`;
 
@@ -173,17 +205,13 @@ async function findOrCreateLineNote(senderId, senderName) {
       const trimTag = (note.tags || []).find((t) => t.startsWith('_line_trim:'));
       const period = trimTag?.split(':')[1];
 
-      if (period && isNoteExpired(note.content, period)) {
-        // note เก่าเกิน → archive แล้วสร้างใหม่
-        await client.query(`UPDATE notes SET archived=true, updated_at=NOW() WHERE id=$1`, [note.id]);
-        console.log('[LINE] archived note', note.id, '(exceeded', period, ')');
-        result = await createLineNote(title, [idTag, `_line_trim:${period}`], client);
-      } else {
-        if (note.title !== title) {
-          await client.query(`UPDATE notes SET title=$1, updated_at=NOW() WHERE id=$2`, [title, note.id]);
-        }
-        result = note;
+      if (note.title !== title) {
+        await client.query(`UPDATE notes SET title=$1, updated_at=NOW() WHERE id=$2`, [title, note.id]);
+        note.title = title;
       }
+      // ตัดวันที่เก่ากว่า period ออก (ย้ายไป archive) — note หลักยังอยู่ที่เดิม
+      if (period) await trimLineNote(note, period, client);
+      result = note;
     } else {
       console.log('[LINE] no active note found → creating new note for', title);
       // ไม่มี active note → สร้างใหม่ inherit trim tag จากโน้ตล่าสุด
@@ -197,6 +225,7 @@ async function findOrCreateLineNote(senderId, senderName) {
       result = await createLineNote(title, tags, client);
     }
 
+    await insertToNote(result.id, bodyHtml, client);
     await client.query('COMMIT');
     return result;
   } catch (err) {
@@ -248,29 +277,49 @@ function getTimeLabel() {
   });
 }
 
-// แทรกข้อความเข้า note — ใช้ single atomic SQL (ไม่ต้อง transaction/FOR UPDATE)
-// PostgreSQL จัดการ row-level lock ให้เอง — concurrent UPDATE จะ serialize อัตโนมัติ
-async function insertToNote(noteId, bodyHtml) {
+const MERGE_WINDOW_MS = 60 * 1000; // ข้อความที่ห่างกัน ≤ 1 นาที → รวมเป็น entry เดียว (บรรทัดเดียวกัน)
+const ENTRY_END = '<!-- LINE_END -->';
+
+// คืน content ใหม่หลังแทรก bodyHtml
+// - วันใหม่ → prepend day header + entry
+// - entry ล่าสุดของวันนี้ส่งมาไม่เกิน 1 นาที → ต่อท้าย entry นั้น (ไม่มี 🕐 ใหม่, รูปเรียงต่อกันบรรทัดเดียว)
+// - ไม่งั้น → entry ใหม่ต่อจาก day marker (บนสุดของวัน)
+function buildContentWithEntry(content, bodyHtml, now = Date.now()) {
+  const html = content || '';
   const todayKey = getTodayKey();
   const marker = `<!-- LINE_DAY:${todayKey} -->`;
-  const timeStr = getTimeLabel();
-  const timeHtml = `<div style="font-size:0.7em;color:#b0a99f;margin:8px 0 2px">🕐 ${timeStr}</div>`;
-  const entryHtml = timeHtml + bodyHtml;
+  const timeHtml = `<div data-line-last="${now}" style="font-size:0.7em;color:#b0a99f;margin:8px 0 2px">🕐 ${getTimeLabel()}</div>`;
+  const entryHtml = timeHtml + bodyHtml + ENTRY_END;
 
-  const dateStr = getDateLabel();
-  const dayHeader = `<hr style="border:none;border-top:1px solid #e7e5e4;margin:12px 0"/><div data-date="${todayKey}" style="font-size:0.75em;color:#a8a29e;margin-bottom:4px">📅 ${dateStr}</div>${marker}`;
-  const fullEntry = dayHeader + entryHtml;
+  const mi = html.indexOf(marker);
+  if (mi === -1) {
+    const dayHeader = `<hr style="border:none;border-top:1px solid #e7e5e4;margin:12px 0"/><div data-date="${todayKey}" style="font-size:0.75em;color:#a8a29e;margin-bottom:4px">📅 ${getDateLabel()}</div>${marker}`;
+    return dayHeader + entryHtml + html;
+  }
 
-  // single UPDATE — PostgreSQL re-evaluates CASE หลังได้ row lock
-  // ถ้า marker มีแล้ว (วันเดียวกัน) → แทรกหลัง marker
-  // ถ้ายังไม่มี (วันใหม่) → prepend ทั้ง day header + entry
-  await pool.query(
-    `UPDATE notes SET content = CASE
-       WHEN content LIKE '%' || $2 || '%' THEN replace(content, $2, $2 || $3)
-       ELSE $4 || COALESCE(content, '')
-     END, updated_at = NOW() WHERE id = $1`,
-    [noteId, marker, entryHtml, fullEntry]
-  );
+  const after = mi + marker.length;
+  const before = html.slice(0, after);
+  const rest = html.slice(after);
+
+  // entry ล่าสุดอยู่ติดกับ marker เสมอ (prepend)
+  const m = rest.match(/^\s*<div[^>]*data-line-last="(\d+)"[^>]*>/);
+  if (m && now - Number(m[1]) <= MERGE_WINDOW_MS) {
+    const body = rest.slice(m[0].length);
+    const endIdx = body.indexOf(ENTRY_END);
+    const nextEntry = body.search(/data-line-last="|data-date="|<!-- LINE_DAY:/);
+    if (endIdx !== -1 && (nextEntry === -1 || endIdx < nextEntry)) {
+      const head = m[0].replace(`data-line-last="${m[1]}"`, `data-line-last="${now}"`);
+      return before + head + body.slice(0, endIdx) + bodyHtml + body.slice(endIdx);
+    }
+  }
+  return before + entryHtml + rest;
+}
+
+// แทรกข้อความเข้า note — read-modify-write ภายใต้ row lock (ใช้ใน transaction ที่ถือ advisory lock ของ sender)
+async function insertToNote(noteId, bodyHtml, db) {
+  const { rows } = await db.query(`SELECT content FROM notes WHERE id=$1 FOR UPDATE`, [noteId]);
+  const newContent = buildContentWithEntry(rows[0]?.content, bodyHtml);
+  await db.query(`UPDATE notes SET content=$1, updated_at=NOW() WHERE id=$2`, [newContent, noteId]);
 }
 
 // Webhook endpoint
@@ -311,8 +360,6 @@ router.post('/', async (req, res) => {
     try {
       console.log('[LINE] sender:', senderId, 'events:', senderEvents.length);
       const senderName = await getSenderName(senderEvents[0]);
-      const note = await findOrCreateLineNote(senderId, senderName);
-      console.log('[LINE] note:', note.id, 'for', senderName);
 
       // รวมทุก message ของ sender นี้เป็น HTML เดียว (ไม่มี timestamp แยก)
       const parts = [];
@@ -363,8 +410,8 @@ router.post('/', async (req, res) => {
       }
 
       if (parts.length > 0) {
-        await insertToNote(note.id, parts.join(''));
-        console.log('[LINE] saved', parts.length, 'part(s) to note', note.id);
+        const note = await saveToLineNote(senderId, senderName, parts.join(''));
+        console.log('[LINE] saved', parts.length, 'part(s) to note', note.id, 'for', senderName);
         await replyMessage(lastReplyToken, `บันทึกใน "${senderName}" แล้ว`);
       }
     } catch (err) {
@@ -442,23 +489,20 @@ router.post('/trim', async (req, res) => {
 
   try {
     // หา LINE notes ที่ active ทั้งหมด
-    const { rows } = await pool.query(`SELECT id, content, tags FROM notes WHERE source='line' AND archived=false AND deleted_at IS NULL`);
-    let archivedCount = 0;
+    const { rows } = await pool.query(`SELECT id, title, content, tags, user_id FROM notes WHERE source='line' AND archived=false AND deleted_at IS NULL AND permanently_deleted_at IS NULL`);
+    let trimmedCount = 0;
 
     for (const note of rows) {
       // อัปเดต _line_trim tag
       const newTags = [...(note.tags || []).filter((t) => !t.startsWith('_line_trim:')), `_line_trim:${period}`];
       await pool.query(`UPDATE notes SET tags=$1 WHERE id=$2`, [newTags, note.id]);
 
-      // เช็คว่าเกิน period หรือยัง → archive
-      if (isNoteExpired(note.content, period)) {
-        await pool.query(`UPDATE notes SET archived=true, updated_at=NOW() WHERE id=$1`, [note.id]);
-        archivedCount++;
-        console.log('[LINE] archived note', note.id, '(exceeded', period, ')');
-      }
+      note.tags = newTags;
+      // ตัดวันที่เก่ากว่า period → ย้ายไป archived note
+      if (await trimLineNote(note, period)) trimmedCount++;
     }
 
-    res.json({ archived: archivedCount, period });
+    res.json({ trimmed: trimmedCount, period });
   } catch (err) {
     console.error('[LINE] trim error:', err.message);
     res.status(500).json({ error: err.message });

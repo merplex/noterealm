@@ -163,13 +163,16 @@ export function AppProvider({ children }) {
       };
       autoSync().then(() => reloadLocal()).catch(console.warn);
 
-      // Auto-trim LINE notes วันละครั้ง (rolling window: newest message vs today)
-      if (loaded.lineTrim) {
+      // Auto-trim LINE notes วันละครั้ง — ตัดวันที่เก่ากว่า period ไปเก็บใน archive
+      // ใช้ค่า default ('month') ถ้ายังไม่เคยกดเลือก (UI แสดง month ถูกเลือกอยู่แล้ว)
+      {
+        const period = loaded.lineTrim || initialState.lineTrim;
         const today = new Date().toLocaleDateString('en-CA');
         const lastTrim = localStorage.getItem('nk_last_trim_date');
-        if (lastTrim !== today) {
-          lineApi.trim(loaded.lineTrim).then(() => {
+        if (period && lastTrim !== today) {
+          lineApi.trim(period).then(async () => {
             localStorage.setItem('nk_last_trim_date', today);
+            await autoSync();
             return reloadLocal();
           }).catch(console.warn);
         }
