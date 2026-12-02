@@ -136,6 +136,13 @@ function splitDaySections(content) {
   return { head: html.slice(0, starts[0].idx), sections };
 }
 
+// "2026-01-08" → "08Jan26"
+function shortDate(key) {
+  const [y, m, d] = key.split('-');
+  const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(m) - 1];
+  return `${d}${mon}${y.slice(2)}`;
+}
+
 // ตัดส่วนที่เก่ากว่า period ออกจาก note → ย้ายไปเก็บใน note ใหม่ที่ archived (ไม่ทิ้งข้อมูล)
 // คืน true ถ้ามีการตัด
 async function trimLineNote(note, period, db = pool) {
@@ -146,7 +153,7 @@ async function trimLineNote(note, period, db = pool) {
   if (old.length === 0) return false;
 
   const dates = old.map((s) => s.date).sort();
-  const title = `${note.title || 'LINE'} (${dates[0]} – ${dates[dates.length - 1]})`;
+  const title = `${note.title || 'LINE'} จาก ${shortDate(dates[0])} - ${shortDate(dates[dates.length - 1])}`;
   const archiveTags = (note.tags || []).filter((t) => !t.startsWith('_line_id:') && !t.startsWith('_line_trim:'));
   await db.query(
     `INSERT INTO notes (id, user_id, title, content, tags, pinned, archived, images, ai_blocks, source, refs, history)
